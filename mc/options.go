@@ -1,9 +1,6 @@
 package mc
 
-import (
-	"iter"
-	"time"
-)
+import "time"
 
 // Option represents a function that modifies cache configuration.
 type Option func(*MemCache)
@@ -21,8 +18,7 @@ func WithJanitorInterval(interval time.Duration) Option {
 
 type usageEvictor interface {
 	Used(key string)
-	GetExcess() int
-	IterWorst() iter.Seq[string]
+	PickWorst() (string, bool)
 	Remove(key string)
-	RemoveIfExcess(key string) bool
+	RemoveIfWorstAndExcess(key string) bool
 }

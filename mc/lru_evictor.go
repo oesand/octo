@@ -2,7 +2,6 @@ package mc
 
 import (
 	"container/list"
-	"iter"
 	"sync"
 )
 
@@ -57,32 +56,18 @@ func (lru *lruEvictor) Used(key string) {
 	}
 }
 
-func (lru *lruEvictor) GetExcess() int {
+func (lru *lruEvictor) PickWorst() (string, bool) {
 	lru.mu.Lock()
 	defer lru.mu.Unlock()
-
-	if ll := lru.evictList.Len(); ll > lru.capacity {
-		return ll - lru.capacity
-	}
-	return 0
+	return lru.pickWorst()
 }
 
-func (lru *lruEvictor) IterWorst() iter.Seq[string] {
-	return func(yield func(string) bool) {
-		lru.mu.Lock()
-		keys := make([]string, 0, lru.evictList.Len())
-		for ent := lru.evictList.Back(); ent != nil; ent = ent.Prev() {
-			keys = append(keys, ent.Value.(string))
-		}
-		lru.mu.Unlock()
-
-		// Yield without the evictor mutex: callers may acquire key locks.
-		for _, key := range keys {
-			if !yield(key) {
-				break
-			}
-		}
+// pickWorst requires mu to be held and only selects when capacity is exceeded.
+func (lru *lruEvictor) pickWorst() (string, bool) {
+	if lru.evictList.Len() <= lru.capacity {
+		return "", false
 	}
+	return lru.evictList.Back().Value.(string), true
 }
 
 func (lru *lruEvictor) Remove(key string) {
@@ -91,10 +76,11 @@ func (lru *lruEvictor) Remove(key string) {
 	lru.remove(key)
 }
 
-func (lru *lruEvictor) RemoveIfExcess(key string) bool {
+func (lru *lruEvictor) RemoveIfWorstAndExcess(key string) bool {
 	lru.mu.Lock()
 	defer lru.mu.Unlock()
-	if lru.evictList.Len() <= lru.capacity {
+	worst, ok := lru.pickWorst()
+	if !ok || worst != key {
 		return false
 	}
 	return lru.remove(key)

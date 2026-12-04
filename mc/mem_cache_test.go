@@ -236,8 +236,10 @@ func TestMemCache_JanitorPurgeSkipsBlockedProvider(t *testing.T) {
 			if stopped {
 				t.Error("janitor stopped while a busy entry remained")
 			}
-			if _, found := cache.entries.Load("other"); found {
-				t.Error("purge did not remove the other entry")
+			// Expiration still proceeds, but usage eviction stops at a busy worst key.
+			_, found := cache.entries.Load("other")
+			if found != (tc.name != "expiration") {
+				t.Error("unexpected state of the other entry after purge")
 			}
 		})
 	}

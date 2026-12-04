@@ -130,22 +130,22 @@ func (cache *MemCache) janitorPurge() bool {
 
 	if remainEntries {
 		if evc := cache.usageEvictor; evc != nil {
-			excess := evc.GetExcess()
-			if excess > 0 {
-				var removedCount int
-				for key := range evc.IterWorst() {
-					if !cache.keyedMu.TryLock(key) {
-						continue
-					}
-					if evc.RemoveIfExcess(key) {
-						cache.entries.Delete(key)
-						removedCount++
-					}
-					cache.keyedMu.Unlock(key)
-
-					if removedCount >= excess {
-						break
-					}
+			for {
+				key, ok := evc.PickWorst()
+				if !ok {
+					break
+				}
+				// A busy or changed candidate is retried on the next purge.
+				if !cache.keyedMu.TryLock(key) {
+					break
+				}
+				removed := evc.RemoveIfWorstAndExcess(key)
+				if removed {
+					cache.entries.Delete(key)
+				}
+				cache.keyedMu.Unlock(key)
+				if !removed {
+					break
 				}
 			}
 		}

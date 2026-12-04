@@ -1,31 +1,120 @@
 package mc
 
 import (
-	"iter"
-	"slices"
 	"testing"
 	"time"
 )
 
-type pausedIterationEvictor struct {
+type pausedPickEvictor struct {
 	usageEvictor
 	ready  chan struct{}
 	resume chan struct{}
 }
 
-func (evc *pausedIterationEvictor) IterWorst() iter.Seq[string] {
-	return func(yield func(string) bool) {
-		first := true
-		for key := range evc.usageEvictor.IterWorst() {
-			if first {
-				close(evc.ready)
-				<-evc.resume
-				first = false
+func (evc *pausedPickEvictor) PickWorst() (string, bool) {
+	key, ok := evc.usageEvictor.PickWorst()
+	if ok {
+		close(evc.ready)
+		<-evc.resume
+	}
+	return key, ok
+}
+
+func TestJanitorPurge_DoesNotEvictUpdatedCandidate(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opt  Option
+	}{
+		{"LRU", WithLruEviction(2)},
+		{"LFU", WithLfuEviction(2)},
+	} {
+		for _, recreate := range []bool{false, true} {
+			name := "hit"
+			if recreate {
+				name = "recreate"
 			}
-			if !yield(key) {
-				return
+			t.Run(tc.name+"/"+name, func(t *testing.T) {
+				cache := New(tc.opt, WithJanitorInterval(time.Hour))
+				t.Cleanup(func() {
+					for _, key := range []string{"a", "b", "c"} {
+						Forgot(cache, key)
+					}
+					JanitorPurge(cache)
+				})
+				for _, key := range []string{"a", "b", "c"} {
+					if _, err := GetOrCreate(cache, key, time.Hour, func() (string, error) { return key, nil }); err != nil {
+						t.Fatal(err)
+					}
+				}
+				evc := &pausedPickEvictor{cache.usageEvictor, make(chan struct{}), make(chan struct{})}
+				cache.usageEvictor = evc
+				done := make(chan struct{})
+				go func() { JanitorPurge(cache); close(done) }()
+				defer func() { close(evc.resume); <-done }()
+				select {
+				case <-evc.ready:
+				case <-time.After(time.Second):
+					t.Fatal("purge did not select a candidate")
+				}
+				if recreate {
+					Forgot(cache, "a")
+					if _, err := GetOrCreate(cache, "a", time.Hour, func() (string, error) { return "fresh", nil }); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					TryGet[string](cache, "a")
+				}
+				evc.resume <- struct{}{}
+				select {
+				case <-done:
+				case <-time.After(time.Second):
+					t.Fatal("purge did not finish")
+				}
+				if found, _, _ := TryGet[string](cache, "a"); !found {
+					t.Error("updated candidate was evicted")
+				}
+				if _, found := cache.entries.Load("b"); !found {
+					t.Error("purge did not defer eviction after the candidate changed")
+				}
+				cache.usageEvictor = evc.usageEvictor
+				JanitorPurge(cache)
+				if _, found := cache.entries.Load("b"); found {
+					t.Error("next purge did not evict the current worst key")
+				}
+			})
+		}
+	}
+}
+
+func TestJanitorPurge_DefersBusyWorstUntilNextPurge(t *testing.T) {
+	for _, opt := range []Option{WithLruEviction(1), WithLfuEviction(1)} {
+		cache := New(opt, WithJanitorInterval(time.Hour))
+		for _, key := range []string{"a", "b"} {
+			if _, err := GetOrCreate(cache, key, time.Hour, func() (string, error) { return key, nil }); err != nil {
+				t.Fatal(err)
 			}
 		}
+		cache.keyedMu.Lock("a")
+		done := make(chan struct{})
+		go func() { JanitorPurge(cache); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			cache.keyedMu.Unlock("a")
+			t.Fatal("purge blocked on the busy worst key")
+		}
+		cache.keyedMu.Unlock("a")
+		for _, key := range []string{"a", "b"} {
+			if _, found := cache.entries.Load(key); !found {
+				t.Errorf("eviction was not deferred for %q", key)
+			}
+		}
+		JanitorPurge(cache)
+		if _, found := cache.entries.Load("a"); found {
+			t.Error("next purge did not evict the formerly busy key")
+		}
+		Forgot(cache, "b")
+		JanitorPurge(cache)
 	}
 }
 
@@ -46,7 +135,7 @@ func TestJanitorPurge_DoesNotEvictAfterSpaceIsFreed(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			evc := &pausedIterationEvictor{cache.usageEvictor, make(chan struct{}), make(chan struct{})}
+			evc := &pausedPickEvictor{cache.usageEvictor, make(chan struct{}), make(chan struct{})}
 			cache.usageEvictor = evc
 			defer close(evc.resume)
 			done := make(chan struct{})
@@ -295,47 +384,6 @@ func TestGetOrCreate_HitsUpdateEvictionUsage(t *testing.T) {
 				if found != (key != tc.evict) || (found && value != key) {
 					t.Errorf("unexpected entry %q after eviction: found=%v value=%q", key, found, value)
 				}
-			}
-		})
-	}
-}
-
-func TestIterWorst_AllowsUpdatesDuringYield(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		evc  usageEvictor
-	}{
-		{"LRU", newLruEvictor(2)},
-		{"LFU", newLfuEvictor(2)},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			tc.evc.Used("a")
-			tc.evc.Used("b")
-			var got []string
-			var updates []chan struct{}
-			for key := range tc.evc.IterWorst() {
-				got = append(got, key)
-				done := make(chan struct{})
-				updates = append(updates, done)
-				go func() {
-					tc.evc.Used(key)
-					tc.evc.Remove(key)
-					close(done)
-				}()
-				select {
-				case <-done:
-				case <-time.After(time.Second):
-					t.Error("evictor update blocked during yield")
-				}
-				if t.Failed() {
-					break
-				}
-			}
-			for _, done := range updates {
-				<-done
-			}
-			if !slices.Equal(got, []string{"a", "b"}) {
-				t.Fatalf("unexpected snapshot order: %v", got)
 			}
 		})
 	}
