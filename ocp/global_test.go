@@ -7,7 +7,7 @@ import (
 	"github.com/oesand/octo/ocp"
 )
 
-var _ = ocp.Collect("main",
+var _ = ocp.CollectGroup("main",
 	ocp.Inject2(octo.Resolve[*First], octo.Resolve[*Second], NewStruct),
 	ocp.InjectR2(NewStruct),
 )
