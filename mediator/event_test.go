@@ -3,6 +3,7 @@ package mediator_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -59,6 +60,32 @@ func TestPublish_LateResultAfterReturn(t *testing.T) {
 
 type EventX struct {
 	Name string
+}
+
+func TestPublish_InterfaceHandler(t *testing.T) {
+	for _, wantErr := range []error{nil, errors.New("handler failed")} {
+		t.Run(fmt.Sprint(wantErr), func(t *testing.T) {
+			container := octo.New()
+			var calls atomic.Int32
+			event := EventX{Name: "interface"}
+			octo.InjectValue[mediator.EventHandler[EventX]](container,
+				publishTestHandler(func(_ context.Context, got EventX) error {
+					calls.Add(1)
+					if got != event {
+						t.Errorf("expected event %v, got %v", event, got)
+					}
+					return wantErr
+				}))
+
+			err := mediator.Publish(mediator.Inject(container), context.Background(), event)
+			if !errors.Is(err, wantErr) {
+				t.Fatalf("expected error %v, got %v", wantErr, err)
+			}
+			if got := calls.Load(); got != 1 {
+				t.Fatalf("expected one handler call, got %d", got)
+			}
+		})
+	}
 }
 
 type EventHandlerX struct {
