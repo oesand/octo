@@ -111,9 +111,12 @@ func (cache *MemCache) janitorPurge() bool {
 
 	cache.entries.Range(func(k, _ interface{}) bool {
 		key := k.(string)
-		cache.keyedMu.Lock(key)
+		if !cache.keyedMu.TryLock(key) {
+			remainEntries = true
+			return true
+		}
 
-		// The entry may have been removed or replaced while waiting for the key.
+		// Range may have observed an entry that was since removed or replaced.
 		e, has := cache.entries.Load(key)
 		if !has {
 			cache.keyedMu.Unlock(key)
@@ -139,7 +142,9 @@ func (cache *MemCache) janitorPurge() bool {
 			if excess > 0 {
 				var removedCount int
 				for key := range evc.IterWorst() {
-					cache.keyedMu.Lock(key)
+					if !cache.keyedMu.TryLock(key) {
+						continue
+					}
 					if evc.RemoveIfExcess(key) {
 						cache.entries.Delete(key)
 						removedCount++

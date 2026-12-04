@@ -171,121 +171,75 @@ func TestMemCache_JanitorPurge(t *testing.T) {
 	}
 }
 
-func TestMemCache_JanitorPurgeReloadsEntryAfterLock(t *testing.T) {
-	for _, replace := range []bool{false, true} {
-		name := "removed"
-		if replace {
-			name = "replaced"
-		}
-		t.Run(name, func(t *testing.T) {
-			var cache MemCache
-			cache.entries.Store("key", &cacheEntry{expiredAt: time.Now().Add(-time.Hour)})
-			cache.keyedMu.Lock("key")
-			locked := true
+func TestMemCache_JanitorPurgeSkipsBlockedProvider(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts []Option
+	}{
+		{"expiration", nil},
+		{"LRU", []Option{WithLruEviction(1)}},
+		{"LFU", []Option{WithLfuEviction(1)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cache := New(append(tc.opts, WithJanitorInterval(time.Hour))...)
+			for _, key := range []string{"busy", "other"} {
+				if _, err := GetOrCreate(cache, key, time.Hour, func() (string, error) {
+					return key, nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ExtendUntil(cache, "busy", time.Now().Add(-time.Hour))
+			if tc.name == "expiration" {
+				ExtendUntil(cache, "other", time.Now().Add(-time.Hour))
+			}
+
+			started := make(chan struct{})
+			release := make(chan struct{})
+			providerDone := make(chan error, 1)
+			go func() {
+				_, err := GetOrCreate(cache, "busy", time.Hour, func() (string, error) {
+					close(started)
+					<-release
+					return "fresh", nil
+				})
+				providerDone <- err
+			}()
+			<-started
+			purged := make(chan struct{})
+			var stopped bool
+			go func() {
+				stopped = cache.janitorPurge()
+				close(purged)
+			}()
 			defer func() {
-				if locked {
-					cache.keyedMu.Unlock("key")
+				close(release)
+				if err := <-providerDone; err != nil {
+					t.Error(err)
+				}
+				<-purged
+				if found, _, value := TryGet[string](cache, "busy"); !found || value != "fresh" {
+					t.Error("provider's refreshed value was lost")
+				}
+				ExtendUntil(cache, "busy", time.Now().Add(-time.Hour))
+				JanitorPurge(cache)
+				if _, found := cache.entries.Load("busy"); found {
+					t.Error("next purge did not clean the previously busy key")
 				}
 			}()
 
-			done := make(chan bool, 1)
-			go func() { done <- cache.janitorPurge() }()
-
-			// Wait until Range has read the old entry and is waiting for its key.
-			deadline := time.Now().Add(time.Second)
-			for {
-				cache.keyedMu.mu.Lock()
-				waiting := cache.keyedMu.locks["key"].wait > 1
-				cache.keyedMu.mu.Unlock()
-				if waiting {
-					break
-				}
-				if time.Now().After(deadline) {
-					t.Fatal("purge did not wait for the key")
-				}
-				time.Sleep(time.Millisecond)
-			}
-
-			cache.entries.Delete("key")
-			if replace {
-				cache.entries.Store("key", &cacheEntry{
-					expiredAt: time.Now().Add(time.Hour), value: "fresh",
-				})
-			}
-			cache.keyedMu.Unlock("key")
-			locked = false
-
 			select {
-			case stopped := <-done:
-				if stopped == replace {
-					t.Errorf("unexpected janitor stop decision: %v", stopped)
-				}
+			case <-purged:
 			case <-time.After(time.Second):
-				t.Fatal("purge did not complete")
+				t.Fatal("purge blocked on a running provider")
 			}
-			found, _, value := TryGet[string](&cache, "key")
-			if found != replace || (replace && value != "fresh") {
-				t.Fatalf("unexpected entry after purge: found=%v value=%q", found, value)
+			if stopped {
+				t.Error("janitor stopped while a busy entry remained")
+			}
+			if _, found := cache.entries.Load("other"); found {
+				t.Error("purge did not remove the other entry")
 			}
 		})
-	}
-}
-
-func TestMemCache_JanitorPurgeReleasesEachKeyBeforeWaitingForNext(t *testing.T) {
-	var cache MemCache
-	locked := map[string]bool{"a": true, "b": true}
-	for key := range locked {
-		cache.entries.Store(key, &cacheEntry{expiredAt: time.Now().Add(-time.Hour)})
-		cache.keyedMu.Lock(key)
-	}
-	defer func() {
-		for key, held := range locked {
-			if held {
-				cache.keyedMu.Unlock(key)
-			}
-		}
-	}()
-	done := make(chan struct{})
-	go func() {
-		JanitorPurge(&cache)
-		close(done)
-	}()
-	waitForKey := func(keys ...string) string {
-		t.Helper()
-		deadline := time.Now().Add(time.Second)
-		for time.Now().Before(deadline) {
-			cache.keyedMu.mu.Lock()
-			for _, key := range keys {
-				if entry := cache.keyedMu.locks[key]; entry != nil && entry.wait > 1 {
-					cache.keyedMu.mu.Unlock()
-					return key
-				}
-			}
-			cache.keyedMu.mu.Unlock()
-			time.Sleep(time.Millisecond)
-		}
-		t.Fatal("purge did not wait for a key")
-		return ""
-	}
-	first := waitForKey("a", "b")
-	second := "a"
-	if first == second {
-		second = "b"
-	}
-	cache.keyedMu.Unlock(first)
-	locked[first] = false
-	waitForKey(second)
-	if cache.keyedMu.TryLock(first) {
-		cache.keyedMu.Unlock(first)
-	} else {
-		t.Error("purge holds an expired key while waiting for another key")
-	}
-	cache.keyedMu.Unlock(second)
-	locked[second] = false
-	select {
-	case <-done:
-	case <-time.After(time.Second):
-		t.Fatal("purge did not complete")
 	}
 }
 
