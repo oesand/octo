@@ -46,7 +46,8 @@ func TestPublish_LateResultAfterReturn(t *testing.T) {
 					}))
 				}
 
-				err := mediator.Publish(mediator.Inject(container), ctx, EventX{})
+				mediator.Inject(container)
+				err := mediator.Publish(octo.Resolve[*mediator.Manager](container), ctx, EventX{})
 				// The slow handler finishes only after Publish has returned.
 				close(release)
 				synctest.Wait()
@@ -77,7 +78,8 @@ func TestPublish_InterfaceHandler(t *testing.T) {
 					return wantErr
 				}))
 
-			err := mediator.Publish(mediator.Inject(container), context.Background(), event)
+			mediator.Inject(container)
+			err := mediator.Publish(octo.Resolve[*mediator.Manager](container), context.Background(), event)
 			if !errors.Is(err, wantErr) {
 				t.Fatalf("expected error %v, got %v", wantErr, err)
 			}
@@ -111,7 +113,8 @@ func TestPublish_SingleHandler(t *testing.T) {
 	container := octo.New()
 	h1 := &EventHandlerX{}
 	octo.InjectValue(container, h1)
-	manager := mediator.Inject(container)
+	mediator.Inject(container)
+	manager := octo.Resolve[*mediator.Manager](container)
 
 	ev := EventX{Name: "test"}
 	err := mediator.Publish(manager, context.Background(), ev)
@@ -129,7 +132,8 @@ func TestPublish_MultipleHandlers(t *testing.T) {
 	h1, h2 := &EventHandlerX{}, &EventHandlerX{}
 	octo.InjectValue(container, h1)
 	octo.InjectValue(container, h2)
-	manager := mediator.Inject(container)
+	mediator.Inject(container)
+	manager := octo.Resolve[*mediator.Manager](container)
 
 	err := mediator.Publish(manager, context.Background(), EventX{"multi"})
 	if err != nil {
@@ -146,7 +150,8 @@ func TestPublish_MultipleHandlersCancelled(t *testing.T) {
 	h1, h2 := &BlockHandler{}, &EventHandlerX{}
 	octo.InjectValue(container, h1)
 	octo.InjectValue(container, h2)
-	manager := mediator.Inject(container)
+	mediator.Inject(container)
+	manager := octo.Resolve[*mediator.Manager](container)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
 	defer cancel()

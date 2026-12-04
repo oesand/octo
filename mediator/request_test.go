@@ -35,7 +35,8 @@ func TestSend_RequestHandler(t *testing.T) {
 	handler2 := &TestRequestHandler{}
 	octo.InjectValue(container, handler2)
 
-	manager := mediator.Inject(container)
+	mediator.Inject(container)
+	manager := octo.Resolve[*mediator.Manager](container)
 
 	resp, err := mediator.Send(manager, context.Background(), TestRequest{Value: 3})
 	if err != nil {

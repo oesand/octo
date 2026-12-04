@@ -9,21 +9,12 @@ import (
 )
 
 // Inject injects a Manager into the container if not already registered.
-//
-// Options will be applied in any case.
-func Inject(container *octo.Container) *Manager {
-	manager := octo.TryResolve[*Manager](container)
-	if manager != nil {
-		if manager.container == nil {
-			panic("Manager cannot be injected manually")
-		}
-	} else {
-		manager = &Manager{
+func Inject(container *octo.Container) bool {
+	return octo.TryInject(container, func(container *octo.Container) *Manager {
+		return &Manager{
 			container: container,
 		}
-		octo.InjectValue(container, manager)
-	}
-	return manager
+	})
 }
 
 type handleEvent func(ctx context.Context, event any) error
