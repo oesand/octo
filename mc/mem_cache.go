@@ -220,6 +220,12 @@ func TryGet[T any](cache *MemCache, key string) (bool, time.Duration, T) {
 
 // GetOrCreate retrieves the value for a key or generates it using the provider.
 // If the key is expired or missing, provider() is called and stored for the specified duration.
+//
+// The provider runs while the key is locked. It must not directly or indirectly
+// call TryGet, GetOrCreate, ExtendUntil, or Forgot for the same cache and key,
+// or wait for work that does so: these calls would deadlock.
+// Providers accessing other keys must avoid circular dependencies between keys
+// (for example, a provider for "a" waiting for "b" while a provider for "b" waits for "a").
 func GetOrCreate[T any](cache *MemCache, key string, d time.Duration, provider func() (T, error)) (T, error) {
 	var nilVal T
 	if d < 5*time.Millisecond {
