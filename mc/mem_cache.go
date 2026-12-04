@@ -11,18 +11,10 @@ import (
 const DefaultJanitorInterval = 1 * time.Minute
 
 // Inject injects a MemCache into the container if not already registered.
-func Inject(container *octo.Container, options ...Option) *MemCache {
-	cache := octo.TryResolve[*MemCache](container)
-	if cache == nil {
-		cache = new(MemCache)
-		octo.InjectValue(container, cache)
-	}
-
-	for _, option := range options {
-		option(cache)
-	}
-
-	return cache
+func Inject(container *octo.Container, options ...Option) bool {
+	return octo.TryInject[*MemCache](container, func(container *octo.Container) *MemCache {
+		return New(options...)
+	})
 }
 
 func New(options ...Option) *MemCache {
