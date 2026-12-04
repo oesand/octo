@@ -7,6 +7,67 @@ import (
 	"time"
 )
 
+func TestJanitor_StopsWithoutTick(t *testing.T) {
+	var cache MemCache
+	ticker := time.NewTicker(time.Hour)
+	defer ticker.Stop()
+	cache.janitor = ticker
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		cache.runJanitor(ticker, stop, nil)
+		close(done)
+	}()
+	ticker.Stop()
+	close(stop)
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("janitor did not exit after stop signal")
+	}
+}
+
+func TestJanitor_StaleTickerReleasesMutex(t *testing.T) {
+	var cache MemCache
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	done := make(chan struct{})
+	go func() {
+		cache.runJanitor(ticker, nil, nil)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("stale janitor did not exit")
+	}
+	if !cache.janitorMu.TryLock() {
+		t.Fatal("janitor exited with janitorMu locked")
+	}
+	cache.janitorMu.Unlock()
+}
+
+func TestJanitor_ManualPurgeSignalsStopAndAllowsRestart(t *testing.T) {
+	cache := New(WithJanitorInterval(time.Hour))
+	var previous <-chan struct{}
+	for i := 0; i < 2; i++ {
+		cache.checkIfRunJanitor()
+		cache.janitorMu.Lock()
+		stop := cache.janitorStop
+		cache.janitorMu.Unlock()
+		if stop == nil || stop == previous {
+			t.Fatal("janitor did not start with a new stop channel")
+		}
+		JanitorPurge(cache)
+		select {
+		case <-stop:
+		default:
+			t.Fatal("manual purge did not signal janitor to stop")
+		}
+		previous = stop
+	}
+}
+
 // Test basic GetOrCreate and TryGet logic.
 func TestMemCache_Basic(t *testing.T) {
 	var mc MemCache
@@ -29,6 +90,31 @@ func TestMemCache_Basic(t *testing.T) {
 	// Provider should not have been called again.
 	if providerCalls != 1 {
 		t.Fatalf("expected 1 provider call, got %d", providerCalls)
+	}
+}
+
+func TestMemCache_NilValue(t *testing.T) {
+	cache := New()
+	t.Cleanup(func() {
+		Forgot(cache, "nil")
+		JanitorPurge(cache)
+	})
+	providerCalls := 0
+	provider := func() (any, error) {
+		providerCalls++
+		return nil, nil
+	}
+	if value, err := GetOrCreate(cache, "nil", time.Hour, provider); err != nil || value != nil {
+		t.Fatalf("unexpected initial value: %v, %v", value, err)
+	}
+	if found, ttl, value := TryGet[any](cache, "nil"); !found || ttl <= 0 || value != nil {
+		t.Fatalf("unexpected cached nil: found=%v ttl=%v value=%v", found, ttl, value)
+	}
+	if value, err := GetOrCreate(cache, "nil", time.Hour, provider); err != nil || value != nil {
+		t.Fatalf("unexpected cached value: %v, %v", value, err)
+	}
+	if providerCalls != 1 {
+		t.Fatalf("provider called %d times, want 1", providerCalls)
 	}
 }
 
@@ -82,6 +168,80 @@ func TestMemCache_JanitorPurge(t *testing.T) {
 	stopped = mc.janitorPurge()
 	if !stopped {
 		t.Fatal("expected janitor to stop (no live entries)")
+	}
+}
+
+func TestMemCache_JanitorPurgeSkipsBlockedProvider(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts []Option
+	}{
+		{"expiration", nil},
+		{"LRU", []Option{WithLruEviction(1)}},
+		{"LFU", []Option{WithLfuEviction(1)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cache := newManualPurgeCache(t, tc.opts...)
+			for _, key := range []string{"busy", "other"} {
+				if _, err := GetOrCreate(cache, key, time.Hour, func() (string, error) {
+					return key, nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ExtendUntil(cache, "busy", time.Now().Add(-time.Hour))
+			if tc.name == "expiration" {
+				ExtendUntil(cache, "other", time.Now().Add(-time.Hour))
+			}
+
+			started := make(chan struct{})
+			release := make(chan struct{})
+			providerDone := make(chan error, 1)
+			go func() {
+				_, err := GetOrCreate(cache, "busy", time.Hour, func() (string, error) {
+					close(started)
+					<-release
+					return "fresh", nil
+				})
+				providerDone <- err
+			}()
+			<-started
+			purged := make(chan struct{})
+			var stopped bool
+			go func() {
+				stopped = cache.janitorPurge()
+				close(purged)
+			}()
+			defer func() {
+				close(release)
+				if err := <-providerDone; err != nil {
+					t.Error(err)
+				}
+				<-purged
+				if found, _, value := TryGet[string](cache, "busy"); !found || value != "fresh" {
+					t.Error("provider's refreshed value was lost")
+				}
+				ExtendUntil(cache, "busy", time.Now().Add(-time.Hour))
+				JanitorPurge(cache)
+				if _, found := cache.entries.Load("busy"); found {
+					t.Error("next purge did not clean the previously busy key")
+				}
+			}()
+
+			select {
+			case <-purged:
+			case <-time.After(time.Second):
+				t.Fatal("purge blocked on a running provider")
+			}
+			if stopped {
+				t.Error("janitor stopped while a busy entry remained")
+			}
+			// Expiration still proceeds, but usage eviction stops at a busy worst key.
+			_, found := cache.entries.Load("other")
+			if found != (tc.name != "expiration") {
+				t.Error("unexpected state of the other entry after purge")
+			}
+		})
 	}
 }
 

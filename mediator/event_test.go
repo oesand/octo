@@ -3,16 +3,91 @@ package mediator_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/oesand/octo"
 	"github.com/oesand/octo/mediator"
 )
 
+type publishTestHandler func(context.Context, EventX) error
+
+func (h publishTestHandler) Notification(ctx context.Context, event EventX) error {
+	return h(ctx, event)
+}
+
+func TestPublish_LateResultAfterReturn(t *testing.T) {
+	for _, reason := range []string{"cancel", "handler error"} {
+		t.Run(reason, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				container := octo.New()
+				started, release := make(chan struct{}), make(chan struct{})
+				octo.InjectValue(container, publishTestHandler(func(context.Context, EventX) error {
+					close(started)
+					<-release
+					return nil
+				}))
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				want := error(context.Canceled)
+				if reason == "cancel" {
+					go func() {
+						<-started
+						cancel()
+					}()
+				} else {
+					want = errors.New("handler failed")
+					octo.InjectValue(container, publishTestHandler(func(context.Context, EventX) error {
+						<-started
+						return want
+					}))
+				}
+
+				mediator.Inject(container)
+				err := mediator.Publish(octo.Resolve[*mediator.Manager](container), ctx, EventX{})
+				// The slow handler finishes only after Publish has returned.
+				close(release)
+				synctest.Wait()
+				if !errors.Is(err, want) {
+					t.Fatalf("expected %v, got %v", want, err)
+				}
+			})
+		})
+	}
+}
+
 type EventX struct {
 	Name string
+}
+
+func TestPublish_InterfaceHandler(t *testing.T) {
+	for _, wantErr := range []error{nil, errors.New("handler failed")} {
+		t.Run(fmt.Sprint(wantErr), func(t *testing.T) {
+			container := octo.New()
+			var calls atomic.Int32
+			event := EventX{Name: "interface"}
+			octo.InjectValue[mediator.EventHandler[EventX]](container,
+				publishTestHandler(func(_ context.Context, got EventX) error {
+					calls.Add(1)
+					if got != event {
+						t.Errorf("expected event %v, got %v", event, got)
+					}
+					return wantErr
+				}))
+
+			mediator.Inject(container)
+			err := mediator.Publish(octo.Resolve[*mediator.Manager](container), context.Background(), event)
+			if !errors.Is(err, wantErr) {
+				t.Fatalf("expected error %v, got %v", wantErr, err)
+			}
+			if got := calls.Load(); got != 1 {
+				t.Fatalf("expected one handler call, got %d", got)
+			}
+		})
+	}
 }
 
 type EventHandlerX struct {
@@ -38,7 +113,8 @@ func TestPublish_SingleHandler(t *testing.T) {
 	container := octo.New()
 	h1 := &EventHandlerX{}
 	octo.InjectValue(container, h1)
-	manager := mediator.Inject(container)
+	mediator.Inject(container)
+	manager := octo.Resolve[*mediator.Manager](container)
 
 	ev := EventX{Name: "test"}
 	err := mediator.Publish(manager, context.Background(), ev)
@@ -56,7 +132,8 @@ func TestPublish_MultipleHandlers(t *testing.T) {
 	h1, h2 := &EventHandlerX{}, &EventHandlerX{}
 	octo.InjectValue(container, h1)
 	octo.InjectValue(container, h2)
-	manager := mediator.Inject(container)
+	mediator.Inject(container)
+	manager := octo.Resolve[*mediator.Manager](container)
 
 	err := mediator.Publish(manager, context.Background(), EventX{"multi"})
 	if err != nil {
@@ -73,7 +150,8 @@ func TestPublish_MultipleHandlersCancelled(t *testing.T) {
 	h1, h2 := &BlockHandler{}, &EventHandlerX{}
 	octo.InjectValue(container, h1)
 	octo.InjectValue(container, h2)
-	manager := mediator.Inject(container)
+	mediator.Inject(container)
+	manager := octo.Resolve[*mediator.Manager](container)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
 	defer cancel()

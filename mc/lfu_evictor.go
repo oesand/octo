@@ -2,13 +2,12 @@ package mc
 
 import (
 	"container/list"
-	"iter"
-	"slices"
 	"sync"
 )
 
 // WithLfuEviction returns an Option that configures the cache to use an
 // LFU (least-frequently-used) usage evictor with the specified capacity.
+// Capacity is enforced asynchronously: overflow wakes the background janitor.
 //
 // It panics:
 //
@@ -51,14 +50,14 @@ type lfuEntry struct {
 	elem *list.Element
 }
 
-func (lfu *lfuEvictor) Used(key string) {
+func (lfu *lfuEvictor) Used(key string) bool {
 	lfu.mu.Lock()
 	defer lfu.mu.Unlock()
 
 	// Existing entry
 	if ent, ok := lfu.entries[key]; ok {
 		lfu.bump(ent)
-		return
+		return len(lfu.entries) > lfu.capacity
 	}
 
 	// New entry
@@ -75,6 +74,7 @@ func (lfu *lfuEvictor) Used(key string) {
 
 	ent.elem = ll.PushBack(ent)
 	lfu.entries[key] = ent
+	return len(lfu.entries) > lfu.capacity
 }
 
 func (lfu *lfuEvictor) bump(ent *lfuEntry) {
@@ -97,51 +97,46 @@ func (lfu *lfuEvictor) bump(ent *lfuEntry) {
 	ent.elem = newLL.PushBack(ent)
 }
 
-func (lfu *lfuEvictor) GetExcess() int {
+func (lfu *lfuEvictor) PickWorst() (string, bool) {
 	lfu.mu.Lock()
 	defer lfu.mu.Unlock()
-
-	if excess := len(lfu.entries) - lfu.capacity; excess > 0 {
-		return excess
-	}
-	return 0
+	return lfu.pickWorst()
 }
 
-func (lfu *lfuEvictor) IterWorst() iter.Seq[string] {
-	return func(yield func(string) bool) {
-		lfu.mu.Lock()
-		defer lfu.mu.Unlock()
-
-		// Collect existing frequencies
-		freqs := make([]int, 0, len(lfu.freqLists))
-		for f := range lfu.freqLists {
-			freqs = append(freqs, f)
-		}
-
-		// Lowest frequency = worst
-		slices.Sort(freqs)
-
-		for _, freq := range freqs {
-			ll := lfu.freqLists[freq]
-
-			// Oldest → newest within the same frequency
-			for e := ll.Front(); e != nil; e = e.Next() {
-				ent := e.Value.(*lfuEntry)
-				if !yield(ent.key) {
-					return
-				}
-			}
+// pickWorst requires mu to be held and only selects when capacity is exceeded.
+func (lfu *lfuEvictor) pickWorst() (string, bool) {
+	if len(lfu.entries) <= lfu.capacity {
+		return "", false
+	}
+	var worst *lfuEntry
+	for freq, ll := range lfu.freqLists {
+		if worst == nil || freq < worst.freq {
+			worst = ll.Front().Value.(*lfuEntry)
 		}
 	}
+	return worst.key, true
 }
 
 func (lfu *lfuEvictor) Remove(key string) {
 	lfu.mu.Lock()
 	defer lfu.mu.Unlock()
+	lfu.remove(key)
+}
 
+func (lfu *lfuEvictor) RemoveIfWorstAndExcess(key string) bool {
+	lfu.mu.Lock()
+	defer lfu.mu.Unlock()
+	worst, ok := lfu.pickWorst()
+	if !ok || worst != key {
+		return false
+	}
+	return lfu.remove(key)
+}
+
+func (lfu *lfuEvictor) remove(key string) bool {
 	ent, ok := lfu.entries[key]
 	if !ok {
-		return
+		return false
 	}
 
 	ll := lfu.freqLists[ent.freq]
@@ -151,4 +146,5 @@ func (lfu *lfuEvictor) Remove(key string) {
 	if ll.Len() == 0 {
 		delete(lfu.freqLists, ent.freq)
 	}
+	return true
 }

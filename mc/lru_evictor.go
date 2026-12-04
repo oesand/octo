@@ -2,12 +2,12 @@ package mc
 
 import (
 	"container/list"
-	"iter"
 	"sync"
 )
 
 // WithLruEviction returns an Option that configures the cache to use an
 // LRU (least-recently-used) usage evictor with the specified capacity.
+// Capacity is enforced asynchronously: overflow wakes the background janitor.
 //
 // It panics:
 //
@@ -46,7 +46,7 @@ type lruEvictor struct {
 	evictEntries map[string]*list.Element
 }
 
-func (lru *lruEvictor) Used(key string) {
+func (lru *lruEvictor) Used(key string) bool {
 	lru.mu.Lock()
 	defer lru.mu.Unlock()
 
@@ -55,39 +55,44 @@ func (lru *lruEvictor) Used(key string) {
 	} else {
 		lru.evictEntries[key] = lru.evictList.PushFront(key)
 	}
+	return lru.evictList.Len() > lru.capacity
 }
 
-func (lru *lruEvictor) GetExcess() int {
+func (lru *lruEvictor) PickWorst() (string, bool) {
 	lru.mu.Lock()
 	defer lru.mu.Unlock()
-
-	if ll := lru.evictList.Len(); ll > lru.capacity {
-		return ll - lru.capacity
-	}
-	return 0
+	return lru.pickWorst()
 }
 
-func (lru *lruEvictor) IterWorst() iter.Seq[string] {
-	return func(yield func(string) bool) {
-		lru.mu.Lock()
-		defer lru.mu.Unlock()
-
-		ent := lru.evictList.Back()
-		for ent != nil {
-			if !yield(ent.Value.(string)) {
-				break
-			}
-			ent = ent.Prev()
-		}
+// pickWorst requires mu to be held and only selects when capacity is exceeded.
+func (lru *lruEvictor) pickWorst() (string, bool) {
+	if lru.evictList.Len() <= lru.capacity {
+		return "", false
 	}
+	return lru.evictList.Back().Value.(string), true
 }
 
 func (lru *lruEvictor) Remove(key string) {
 	lru.mu.Lock()
 	defer lru.mu.Unlock()
+	lru.remove(key)
+}
 
+func (lru *lruEvictor) RemoveIfWorstAndExcess(key string) bool {
+	lru.mu.Lock()
+	defer lru.mu.Unlock()
+	worst, ok := lru.pickWorst()
+	if !ok || worst != key {
+		return false
+	}
+	return lru.remove(key)
+}
+
+func (lru *lruEvictor) remove(key string) bool {
 	if ent, has := lru.evictEntries[key]; has {
 		lru.evictList.Remove(ent)
 		delete(lru.evictEntries, key)
+		return true
 	}
+	return false
 }
