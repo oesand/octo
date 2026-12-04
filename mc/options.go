@@ -17,7 +17,8 @@ func WithJanitorInterval(interval time.Duration) Option {
 }
 
 type usageEvictor interface {
-	Used(key string)
+	// Used records usage and reports whether capacity is exceeded.
+	Used(key string) bool
 	PickWorst() (string, bool)
 	Remove(key string)
 	RemoveIfWorstAndExcess(key string) bool

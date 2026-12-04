@@ -1,9 +1,25 @@
 package mc
 
 import (
+	"sync"
 	"testing"
 	"time"
 )
+
+// These tests control purge interleavings themselves, without a background worker.
+func newManualPurgeCache(t *testing.T, options ...Option) *MemCache {
+	t.Helper()
+	cache := New(options...)
+	cache.janitor = time.NewTicker(time.Hour)
+	t.Cleanup(func() {
+		cache.entries.Range(func(key, _ any) bool {
+			Forgot(cache, key.(string))
+			return true
+		})
+		JanitorPurge(cache)
+	})
+	return cache
+}
 
 type pausedPickEvictor struct {
 	usageEvictor
@@ -34,7 +50,7 @@ func TestJanitorPurge_DoesNotEvictUpdatedCandidate(t *testing.T) {
 				name = "recreate"
 			}
 			t.Run(tc.name+"/"+name, func(t *testing.T) {
-				cache := New(tc.opt, WithJanitorInterval(time.Hour))
+				cache := newManualPurgeCache(t, tc.opt)
 				t.Cleanup(func() {
 					for _, key := range []string{"a", "b", "c"} {
 						Forgot(cache, key)
@@ -88,7 +104,7 @@ func TestJanitorPurge_DoesNotEvictUpdatedCandidate(t *testing.T) {
 
 func TestJanitorPurge_DefersBusyWorstUntilNextPurge(t *testing.T) {
 	for _, opt := range []Option{WithLruEviction(1), WithLfuEviction(1)} {
-		cache := New(opt, WithJanitorInterval(time.Hour))
+		cache := newManualPurgeCache(t, opt)
 		for _, key := range []string{"a", "b"} {
 			if _, err := GetOrCreate(cache, key, time.Hour, func() (string, error) { return key, nil }); err != nil {
 				t.Fatal(err)
@@ -127,7 +143,7 @@ func TestJanitorPurge_DoesNotEvictAfterSpaceIsFreed(t *testing.T) {
 		{"LFU", WithLfuEviction(2)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cache := New(tc.opt)
+			cache := newManualPurgeCache(t, tc.opt)
 			for _, key := range []string{"a", "b", "c"} {
 				if _, err := GetOrCreate(cache, key, time.Hour, func() (string, error) {
 					return key, nil
@@ -232,7 +248,7 @@ func TestWithLfuEviction_PanicsIfAlreadySet(t *testing.T) {
 }
 
 func TestMemCache_LruEvictionIntegration(t *testing.T) {
-	c := New(WithLruEviction(2))
+	c := newManualPurgeCache(t, WithLruEviction(2))
 
 	// Create three entries; none expire immediately
 	if _, err := GetOrCreate[string](c, "a", time.Hour, func() (string, error) { return "va", nil }); err != nil {
@@ -260,7 +276,7 @@ func TestMemCache_LruEvictionIntegration(t *testing.T) {
 }
 
 func TestMemCache_LfuEvictionIntegration(t *testing.T) {
-	c := New(WithLfuEviction(2))
+	c := newManualPurgeCache(t, WithLfuEviction(2))
 
 	// Create three entries
 	if _, err := GetOrCreate[string](c, "a", time.Hour, func() (string, error) { return "va", nil }); err != nil {
@@ -301,7 +317,7 @@ func TestGetOrCreate_ExpiredValueResetsLfuUsage(t *testing.T) {
 			name = "purge_then_refresh"
 		}
 		t.Run(name, func(t *testing.T) {
-			cache := New(WithLfuEviction(2), WithJanitorInterval(time.Hour))
+			cache := newManualPurgeCache(t, WithLfuEviction(2))
 			t.Cleanup(func() {
 				for _, key := range []string{"a", "b", "c"} {
 					Forgot(cache, key)
@@ -350,7 +366,7 @@ func TestGetOrCreate_HitsUpdateEvictionUsage(t *testing.T) {
 		{"LFU", WithLfuEviction(2), []string{"a", "a", "b"}, "c"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cache := New(tc.option)
+			cache := newManualPurgeCache(t, tc.option)
 			t.Cleanup(func() {
 				for _, key := range []string{"a", "b", "c"} {
 					Forgot(cache, key)
@@ -446,5 +462,93 @@ func TestJanitorPurge_KeepsRunningWhenEntryAddedDuringCleanup(t *testing.T) {
 	cache.janitorMu.Unlock()
 	if !running {
 		t.Error("new entry was left without a janitor")
+	}
+}
+
+func TestPickWorst_RechecksCandidateAndCapacity(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		newEvictor func(int) usageEvictor
+	}{
+		{"LRU", func(capacity int) usageEvictor { return newLruEvictor(capacity) }},
+		{"LFU", func(capacity int) usageEvictor { return newLfuEvictor(capacity) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			evc := tc.newEvictor(2)
+			if _, ok := evc.PickWorst(); ok {
+				t.Fatal("empty evictor returned a candidate")
+			}
+			evc.Used("a")
+			evc.Used("b")
+			if _, ok := evc.PickWorst(); ok {
+				t.Fatal("picked without excess")
+			}
+			evc.Used("c")
+			key, ok := evc.PickWorst()
+			if !ok || key != "a" {
+				t.Fatalf("picked %q, %v; want a", key, ok)
+			}
+			if again, ok := evc.PickWorst(); !ok || again != key {
+				t.Fatal("picking changed the evictor")
+			}
+			evc.Used("a")
+			if evc.RemoveIfWorstAndExcess(key) {
+				t.Fatal("removed a candidate that is no longer worst")
+			}
+			key, ok = evc.PickWorst()
+			if !ok || key != "b" {
+				t.Fatalf("picked %q, %v; want b", key, ok)
+			}
+			evc.Remove("c")
+			if evc.RemoveIfWorstAndExcess(key) {
+				t.Fatal("removed after space was freed")
+			}
+			evc.Used("c")
+			if evc.RemoveIfWorstAndExcess("missing") {
+				t.Fatal("removed a nonexistent key")
+			}
+			if !evc.RemoveIfWorstAndExcess("b") {
+				t.Fatal("did not remove the current worst")
+			}
+			if _, ok := evc.PickWorst(); ok {
+				t.Fatal("still exceeding capacity after removal")
+			}
+		})
+	}
+}
+
+func TestPickWorst_UpdatedKeyCanStillBeWorst(t *testing.T) {
+	for _, evc := range []usageEvictor{newLruEvictor(1), newLfuEvictor(1)} {
+		evc.Used("a")
+		evc.Used("b")
+		evc.PickWorst()
+		evc.Used("a")
+		evc.Used("b")
+		evc.Used("b")
+		if !evc.RemoveIfWorstAndExcess("a") {
+			t.Error("updated key that is still worst was not removed")
+		}
+	}
+}
+
+func TestPickWorst_ConcurrentAccess(t *testing.T) {
+	for _, evc := range []usageEvictor{newLruEvictor(2), newLfuEvictor(2)} {
+		var wg sync.WaitGroup
+		for i := range 20 {
+			wg.Go(func() {
+				key := string(rune('a' + i))
+				for range 50 {
+					evc.Used(key)
+					if worst, ok := evc.PickWorst(); ok {
+						evc.RemoveIfWorstAndExcess(worst)
+					}
+					evc.Remove(key)
+				}
+			})
+		}
+		wg.Wait()
+		if _, ok := evc.PickWorst(); ok {
+			t.Fatal("removed keys left in evictor")
+		}
 	}
 }

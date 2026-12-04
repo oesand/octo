@@ -39,6 +39,7 @@ type MemCache struct {
 	janitorInterval time.Duration
 	janitor         *time.Ticker
 	janitorStop     chan struct{}
+	janitorWake     chan struct{}
 }
 
 type cacheEntry struct {
@@ -60,17 +61,20 @@ func (cache *MemCache) checkIfRunJanitor() {
 	}
 	janitor := time.NewTicker(interval)
 	stop := make(chan struct{})
+	wake := make(chan struct{}, 1)
 	cache.janitor = janitor
 	cache.janitorStop = stop
-	go cache.runJanitor(janitor, stop)
+	cache.janitorWake = wake
+	go cache.runJanitor(janitor, stop, wake)
 }
 
-func (cache *MemCache) runJanitor(janitor *time.Ticker, stop <-chan struct{}) {
+func (cache *MemCache) runJanitor(janitor *time.Ticker, stop, wake <-chan struct{}) {
 	for {
 		select {
 		case <-stop:
 			return
 		case <-janitor.C:
+		case <-wake:
 		}
 		cache.janitorMu.Lock()
 		current := cache.janitor == janitor
@@ -84,16 +88,27 @@ func (cache *MemCache) runJanitor(janitor *time.Ticker, stop <-chan struct{}) {
 	}
 }
 
+func (cache *MemCache) requestJanitorPurge() {
+	cache.janitorMu.Lock()
+	defer cache.janitorMu.Unlock()
+	// Keep at most one pending request; never block a cache writer.
+	select {
+	case cache.janitorWake <- struct{}{}:
+	default:
+	}
+}
+
 func (cache *MemCache) removeFromEvictor(key string) {
 	if evc := cache.usageEvictor; evc != nil {
 		evc.Remove(key)
 	}
 }
 
-func (cache *MemCache) pushUsedToEvictor(key string) {
+func (cache *MemCache) pushUsedToEvictor(key string) bool {
 	if evc := cache.usageEvictor; evc != nil {
-		evc.Used(key)
+		return evc.Used(key)
 	}
+	return false
 }
 
 func (cache *MemCache) janitorPurge() bool {
@@ -165,6 +180,7 @@ func (cache *MemCache) janitorPurge() bool {
 		if cache.janitor != nil {
 			cache.janitor.Stop()
 			cache.janitor = nil
+			cache.janitorWake = nil
 			if cache.janitorStop != nil {
 				close(cache.janitorStop)
 				cache.janitorStop = nil
@@ -210,8 +226,15 @@ func GetOrCreate[T any](cache *MemCache, key string, d time.Duration, provider f
 		return nilVal, errors.New("cache duration must be least 5 milliseconds")
 	}
 
+	var overflow bool
 	cache.keyedMu.Lock(key)
-	defer cache.keyedMu.Unlock(key)
+	defer func() {
+		cache.keyedMu.Unlock(key)
+		// Wake only after releasing the key, so eviction can lock the new entry.
+		if overflow {
+			cache.requestJanitorPurge()
+		}
+	}()
 
 	var entry *cacheEntry
 	e, has := cache.entries.Load(key)
@@ -246,7 +269,7 @@ func GetOrCreate[T any](cache *MemCache, key string, d time.Duration, provider f
 	entry.value = value
 
 	cache.checkIfRunJanitor()
-	cache.pushUsedToEvictor(key)
+	overflow = cache.pushUsedToEvictor(key)
 
 	return value, nil
 }

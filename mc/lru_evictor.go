@@ -7,6 +7,7 @@ import (
 
 // WithLruEviction returns an Option that configures the cache to use an
 // LRU (least-recently-used) usage evictor with the specified capacity.
+// Capacity is enforced asynchronously: overflow wakes the background janitor.
 //
 // It panics:
 //
@@ -45,7 +46,7 @@ type lruEvictor struct {
 	evictEntries map[string]*list.Element
 }
 
-func (lru *lruEvictor) Used(key string) {
+func (lru *lruEvictor) Used(key string) bool {
 	lru.mu.Lock()
 	defer lru.mu.Unlock()
 
@@ -54,6 +55,7 @@ func (lru *lruEvictor) Used(key string) {
 	} else {
 		lru.evictEntries[key] = lru.evictList.PushFront(key)
 	}
+	return lru.evictList.Len() > lru.capacity
 }
 
 func (lru *lruEvictor) PickWorst() (string, bool) {

@@ -7,6 +7,7 @@ import (
 
 // WithLfuEviction returns an Option that configures the cache to use an
 // LFU (least-frequently-used) usage evictor with the specified capacity.
+// Capacity is enforced asynchronously: overflow wakes the background janitor.
 //
 // It panics:
 //
@@ -49,14 +50,14 @@ type lfuEntry struct {
 	elem *list.Element
 }
 
-func (lfu *lfuEvictor) Used(key string) {
+func (lfu *lfuEvictor) Used(key string) bool {
 	lfu.mu.Lock()
 	defer lfu.mu.Unlock()
 
 	// Existing entry
 	if ent, ok := lfu.entries[key]; ok {
 		lfu.bump(ent)
-		return
+		return len(lfu.entries) > lfu.capacity
 	}
 
 	// New entry
@@ -73,6 +74,7 @@ func (lfu *lfuEvictor) Used(key string) {
 
 	ent.elem = ll.PushBack(ent)
 	lfu.entries[key] = ent
+	return len(lfu.entries) > lfu.capacity
 }
 
 func (lfu *lfuEvictor) bump(ent *lfuEntry) {

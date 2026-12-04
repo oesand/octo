@@ -15,7 +15,7 @@ func TestJanitor_StopsWithoutTick(t *testing.T) {
 	stop := make(chan struct{})
 	done := make(chan struct{})
 	go func() {
-		cache.runJanitor(ticker, stop)
+		cache.runJanitor(ticker, stop, nil)
 		close(done)
 	}()
 	ticker.Stop()
@@ -33,7 +33,7 @@ func TestJanitor_StaleTickerReleasesMutex(t *testing.T) {
 	defer ticker.Stop()
 	done := make(chan struct{})
 	go func() {
-		cache.runJanitor(ticker, nil)
+		cache.runJanitor(ticker, nil, nil)
 		close(done)
 	}()
 	select {
@@ -181,7 +181,7 @@ func TestMemCache_JanitorPurgeSkipsBlockedProvider(t *testing.T) {
 		{"LFU", []Option{WithLfuEviction(1)}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cache := New(append(tc.opts, WithJanitorInterval(time.Hour))...)
+			cache := newManualPurgeCache(t, tc.opts...)
 			for _, key := range []string{"busy", "other"} {
 				if _, err := GetOrCreate(cache, key, time.Hour, func() (string, error) {
 					return key, nil
