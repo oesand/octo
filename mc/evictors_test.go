@@ -205,6 +205,51 @@ func TestMemCache_LfuEvictionIntegration(t *testing.T) {
 	}
 }
 
+func TestGetOrCreate_ExpiredValueResetsLfuUsage(t *testing.T) {
+	for _, purgeFirst := range []bool{false, true} {
+		name := "refresh"
+		if purgeFirst {
+			name = "purge_then_refresh"
+		}
+		t.Run(name, func(t *testing.T) {
+			cache := New(WithLfuEviction(2), WithJanitorInterval(time.Hour))
+			t.Cleanup(func() {
+				for _, key := range []string{"a", "b", "c"} {
+					Forgot(cache, key)
+				}
+				JanitorPurge(cache)
+			})
+			get := func(key, want string) {
+				t.Helper()
+				value, err := GetOrCreate(cache, key, time.Hour, func() (string, error) {
+					return want, nil
+				})
+				if err != nil || value != want {
+					t.Fatalf("unexpected value for %q: value=%q err=%v", key, value, err)
+				}
+			}
+			for i := 0; i < 4; i++ {
+				get("a", "old")
+			}
+			get("b", "b")
+			get("b", "b")
+			ExtendUntil(cache, "a", time.Now().Add(-time.Hour))
+			if purgeFirst {
+				JanitorPurge(cache)
+			}
+			get("a", "fresh")
+			get("c", "c")
+			JanitorPurge(cache)
+			for _, key := range []string{"a", "b", "c"} {
+				found, _, value := TryGet[string](cache, key)
+				if found != (key != "a") || (found && value != key) {
+					t.Errorf("unexpected LFU result for %q: found=%v value=%q", key, found, value)
+				}
+			}
+		})
+	}
+}
+
 func TestGetOrCreate_HitsUpdateEvictionUsage(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

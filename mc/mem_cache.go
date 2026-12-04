@@ -246,6 +246,8 @@ func GetOrCreate[T any](cache *MemCache, key string, d time.Duration, provider f
 	if !has {
 		entry = &cacheEntry{}
 		cache.entries.Store(key, entry)
+	} else {
+		cache.removeFromEvictor(key)
 	}
 
 	entry.expiredAt = time.Now().Add(d)
