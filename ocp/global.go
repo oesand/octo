@@ -15,7 +15,15 @@ func ResolveNamed[T any](name string) octo.Provider[T] {
 	}
 }
 
-func Collect(group string, injectors ...Injector) internal.Token {
+func Collect(injectors ...Injector) Injector {
+	return func(container *octo.Container) {
+		for _, injector := range injectors {
+			injector(container)
+		}
+	}
+}
+
+func CollectGroup(group string, injectors ...Injector) internal.Token {
 	pack, has := groupedPack[group]
 	if !has {
 		pack = []Injector{}
