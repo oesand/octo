@@ -54,9 +54,7 @@ func TestScopes(t *testing.T) {
 			}
 			err := tc.initial
 			s.End(&err)
-			if tc.kind != "both" {
-				s.End(&err)
-			}
+			s.End(&err)
 			if err != tc.want || !reflect.DeepEqual(r.calls, tc.calls) {
 				t.Fatalf("err=%v calls=%v; want %v %v", err, r.calls, tc.want, tc.calls)
 			}
@@ -78,9 +76,7 @@ func TestScopeNilError(t *testing.T) {
 				s = CombinedScope(r, r)
 			}
 			s.End(nil)
-			if kind != "both" {
-				s.End(nil)
-			}
+			s.End(nil)
 			want := []string{"close"}
 			if kind == "tx" {
 				want = []string{"commit"}
@@ -146,7 +142,46 @@ func TestCombinedScopeRepeatedEnd(t *testing.T) {
 	s := CombinedScope(r, r)
 	s.End(nil)
 	s.End(nil)
-	if !reflect.DeepEqual(r.calls, []string{"commit", "close", "commit", "close"}) {
+	if !reflect.DeepEqual(r.calls, []string{"commit", "close"}) {
 		t.Fatal(r.calls)
+	}
+}
+
+func TestCombinedScopePanic(t *testing.T) {
+	for _, mode := range []string{"nil pointer", "nil error", "existing error"} {
+		t.Run(mode, func(t *testing.T) {
+			failure := errors.New("operation")
+			var outcome error
+			var errPtr *error
+			if mode != "nil pointer" {
+				errPtr = &outcome
+			}
+			if mode == "existing error" {
+				outcome = failure
+			}
+			r := &resource{closeErr: errors.New("close failed")}
+			s := CombinedScope(r, r)
+			marker := errors.New("panic")
+			func() {
+				defer func() {
+					if got := recover(); got != marker {
+						t.Fatalf("panic=%v; want original panic", got)
+					}
+				}()
+				defer s.End(errPtr)
+				panic(marker)
+			}()
+			s.End(errPtr)
+			if !reflect.DeepEqual(r.calls, []string{"rollback", "close"}) {
+				t.Fatalf("calls=%v; want rollback then close exactly once", r.calls)
+			}
+			if mode == "existing error" {
+				if outcome != failure {
+					t.Fatalf("error=%v", outcome)
+				}
+			} else if outcome != nil {
+				t.Fatalf("error=%v", outcome)
+			}
+		})
 	}
 }

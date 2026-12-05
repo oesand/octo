@@ -25,9 +25,8 @@ func (n noneScope) End(*error) {}
 
 // CombinedScope ends tx before closing conn. Either resource may be nil.
 // It preserves the operation or commit error ahead of a close error.
-// Call End exactly once: each call attempts to end both resources again.
-// Unlike TxScope and ConnScope, its End does not intercept panics; defer it
-// only when transaction outcome is represented by the supplied error.
+// End releases each resource at most once. When deferred directly, it rolls
+// back on panic, closes conn, and re-panics with the original value.
 func CombinedScope(conn Conn, tx Tx) Scope {
 	return &combinedScope{
 		connScope: connScope{conn: conn},
@@ -40,7 +39,14 @@ type combinedScope struct {
 	txScope
 }
 
-func (n combinedScope) End(err *error) {
-	n.txScope.End(err)
-	n.connScope.End(err)
+func (scope *combinedScope) End(err *error) {
+	defer scope.connScope.End(err)
+
+	if r := recover(); r != nil {
+		rollbackErr := Rollback
+		scope.txScope.End(&rollbackErr)
+		panic(r)
+	}
+
+	scope.txScope.End(err)
 }

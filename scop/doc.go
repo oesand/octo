@@ -8,8 +8,7 @@
 //		return nil
 //	}
 //
-// TxScope commits on success and rolls back on errors or panics. SqlRepo shares
-// connections and transactions through returned contexts; nested borrowed scopes
-// do not release their parent's resources. CombinedScope has different panic
-// semantics, documented on its constructor.
+// TxScope and CombinedScope commit on success and roll back on errors or panics.
+// SqlRepo shares connections and transactions through returned contexts; nested
+// borrowed scopes do not release their parent's resources.
 package scop
