@@ -16,6 +16,11 @@ func NewSqlRepo(db *sql.DB) *SqlRepo {
 // Pass the returned context to nested calls to reuse resources. End each returned
 // scope; only the scope that acquired a resource releases it. Do not reuse a
 // derived context after its owning scope ends.
+//
+// Context keys are shared by all SqlRepo instances and are not tied to db.
+// Only pass a resource-bearing context to repositories that use the same DB.
+// A repository using a different DB would reuse the context connection or
+// transaction and execute queries against the original DB instead of its own.
 type SqlRepo struct {
 	db *sql.DB
 }

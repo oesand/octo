@@ -6,8 +6,10 @@ import (
 )
 
 // WrapSqlConn adapts dbConn to Exec without taking ownership. Exec returns -1
-// on execution errors and ignores RowsAffected errors. Columns errors are not
-// exposed by the Rows interface.
+// on execution errors and ignores RowsAffected errors, returning the count
+// supplied by the driver. A nil error does not guarantee the count is available;
+// check driver support before relying on it. This also applies to prepared
+// statements. Columns errors are not exposed by the Rows interface.
 func WrapSqlConn(dbConn *sql.Conn) Exec {
 	return &sqlConn{dbConn}
 }
