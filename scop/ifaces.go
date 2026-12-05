@@ -1,0 +1,29 @@
+package scop
+
+import "context"
+
+// Rows is a minimal result set abstraction used by the scan helpers.
+// It mirrors the small subset of database/sql rows operations needed for mapping.
+type Rows interface {
+	Columns() []string
+	Next() bool
+	Scan(dest ...any) error
+	Close() error
+}
+
+// Stmt is a prepared statement. Exec returns the number of affected rows.
+// The caller must close the statement and any rows returned by Query.
+type Stmt interface {
+	Exec(ctx context.Context, args ...any) (int64, error)
+	Query(ctx context.Context, args ...any) (Rows, error)
+	Close() error
+}
+
+// Exec prepares statements and executes queries with a context.
+// Exec returns the number of affected rows. The caller owns returned statements
+// and rows and must close them.
+type Exec interface {
+	Prepare(ctx context.Context, query string) (Stmt, error)
+	Exec(ctx context.Context, query string, args ...any) (int64, error)
+	Query(ctx context.Context, query string, args ...any) (Rows, error)
+}
