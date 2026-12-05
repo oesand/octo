@@ -6,7 +6,7 @@ import (
 	"testing"
 
 	"github.com/oesand/octo"
-	"github.com/oesand/octo/mediator/flow"
+	"github.com/oesand/octo/flow"
 )
 
 type TestState struct {

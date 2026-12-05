@@ -6,7 +6,7 @@ import (
 	"testing"
 
 	"github.com/oesand/octo"
-	"github.com/oesand/octo/mediator/flow"
+	"github.com/oesand/octo/flow"
 )
 
 func TestTransactional_CallbackRunsDuringSaveState(t *testing.T) {
