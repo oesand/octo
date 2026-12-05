@@ -7,6 +7,8 @@ import "context"
 type Rows interface {
 	Columns() []string
 	Next() bool
+	// Err reports an iteration error after Next returns false.
+	Err() error
 	Scan(dest ...any) error
 	Close() error
 }

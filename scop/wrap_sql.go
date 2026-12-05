@@ -6,8 +6,8 @@ import (
 )
 
 // WrapSqlConn adapts dbConn to Exec without taking ownership. Exec returns -1
-// on execution errors and ignores RowsAffected errors. Columns errors and row
-// iteration errors are not exposed by the Rows interface.
+// on execution errors and ignores RowsAffected errors. Columns errors are not
+// exposed by the Rows interface.
 func WrapSqlConn(dbConn *sql.Conn) Exec {
 	return &sqlConn{dbConn}
 }

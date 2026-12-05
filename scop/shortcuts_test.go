@@ -10,14 +10,16 @@ import (
 )
 
 type testRows struct {
-	values               []int
-	index, scans, closes int
-	scanErr, closeErr    error
+	values                     []int
+	index, scans, closes       int
+	scanErr, closeErr, nextErr error
+	exhausted                  bool
 }
 
 func (r *testRows) Columns() []string { return []string{"value"} }
 func (r *testRows) Next() bool {
 	if r.index >= len(r.values) {
+		r.exhausted = true
 		return false
 	}
 	r.index++
@@ -32,6 +34,12 @@ func (r *testRows) Scan(dest ...any) error {
 	return nil
 }
 func (r *testRows) Close() error { r.closes++; return r.closeErr }
+func (r *testRows) Err() error {
+	if r.exhausted {
+		return r.nextErr
+	}
+	return nil
+}
 
 type executor interface{ Exec }
 
@@ -180,6 +188,55 @@ func TestQueryHelpersCloseOnScanError(t *testing.T) {
 		}
 		if !errors.Is(err, failure) || rows.closes != 1 {
 			t.Fatalf("first=%v err=%v closes=%d", first, err, rows.closes)
+		}
+	}
+}
+
+func TestScanIterationErrors(t *testing.T) {
+	failure := errors.New("read failed")
+	for _, tc := range []struct {
+		name   string
+		first  bool
+		values []int
+	}{
+		{name: "visit before first"},
+		{name: "visit after rows", values: []int{4, 5}},
+		{name: "first before first", first: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rows := &testRows{values: tc.values, nextErr: failure, closeErr: errors.New("close failed")}
+			var value, visits int
+			var err error
+			if tc.first {
+				err = ScanFirst(rows, &value)
+			} else {
+				err = ScanVisit(rows, func(int) bool { visits++; return true }, &value)
+			}
+			if err != failure {
+				t.Fatalf("err=%v; want read failure", err)
+			}
+			if rows.closes != 1 {
+				t.Fatalf("closes=%d", rows.closes)
+			}
+			if visits != len(tc.values) {
+				t.Fatalf("visits=%d", visits)
+			}
+		})
+	}
+}
+
+func TestScanEarlyStopDoesNotReadRemainingRows(t *testing.T) {
+	for _, first := range []bool{false, true} {
+		rows := &testRows{values: []int{4, 5}, nextErr: errors.New("later read failure")}
+		var value int
+		var err error
+		if first {
+			err = ScanFirst(rows, &value)
+		} else {
+			err = ScanVisit(rows, func(int) bool { return false }, &value)
+		}
+		if err != nil || value != 4 || rows.index != 1 || rows.exhausted || rows.closes != 1 {
+			t.Fatalf("first=%v err=%v rows=%+v", first, err, rows)
 		}
 	}
 }

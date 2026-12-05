@@ -12,7 +12,7 @@ import (
 // It always closes rows, including on scan errors and visitor panics.
 // A scan error is wrapped with the row index and takes precedence over a close
 // error. After a panic, rows are closed and the original panic continues.
-// Rows does not expose iteration errors, so these cannot be reported.
+// Iteration errors are returned and take precedence over close errors.
 func ScanVisit(rows Rows, visitor func(int) bool, dest ...any) (err error) {
 	defer func() {
 		closeErr := rows.Close()
@@ -35,12 +35,13 @@ func ScanVisit(rows Rows, visitor func(int) bool, dest ...any) (err error) {
 		i++
 	}
 
-	return nil
+	return rows.Err()
 }
 
 // ScanFirst scans the first row and always closes rows.
-// It returns sql.ErrNoRows for an empty result. Scan errors and sql.ErrNoRows
-// take precedence over close errors; otherwise the close error is returned.
+// It returns sql.ErrNoRows for an empty result without an iteration error.
+// Scan and iteration errors and sql.ErrNoRows take precedence over close errors;
+// otherwise the close error is returned.
 func ScanFirst(rows Rows, dest ...any) (err error) {
 	defer func() {
 		closeErr := rows.Close()
@@ -50,6 +51,9 @@ func ScanFirst(rows Rows, dest ...any) (err error) {
 	}()
 
 	if !rows.Next() {
+		if err = rows.Err(); err != nil {
+			return err
+		}
 		return sql.ErrNoRows
 	}
 
