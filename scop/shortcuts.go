@@ -9,10 +9,18 @@ import (
 // ScanVisit scans rows using a visitor function without unmarshaling into a type.
 // Destinations (dest) are passed directly to rows.Scan for each row, allowing raw
 // value scanning. The visitor receives the 0-based row index. Returning false stops iteration.
-// It closes rows after iteration (even when stopped early) and returns the close
-// error. A scan error is wrapped with the row index and leaves rows open.
+// It always closes rows, including on scan errors and visitor panics.
+// A scan error is wrapped with the row index and takes precedence over a close
+// error. After a panic, rows are closed and the original panic continues.
 // Rows does not expose iteration errors, so these cannot be reported.
-func ScanVisit(rows Rows, visitor func(int) bool, dest ...any) error {
+func ScanVisit(rows Rows, visitor func(int) bool, dest ...any) (err error) {
+	defer func() {
+		closeErr := rows.Close()
+		if err == nil {
+			err = closeErr
+		}
+	}()
+
 	var i int
 	for rows.Next() {
 		err := rows.Scan(dest...)
@@ -27,23 +35,25 @@ func ScanVisit(rows Rows, visitor func(int) bool, dest ...any) error {
 		i++
 	}
 
-	return rows.Close()
+	return nil
 }
 
-// ScanFirst scans the first row and closes rows after a successful scan.
-// It returns sql.ErrNoRows for an empty result. Empty results and scan errors
-// leave rows open; the caller remains responsible for closing them.
-func ScanFirst(rows Rows, dest ...any) error {
+// ScanFirst scans the first row and always closes rows.
+// It returns sql.ErrNoRows for an empty result. Scan errors and sql.ErrNoRows
+// take precedence over close errors; otherwise the close error is returned.
+func ScanFirst(rows Rows, dest ...any) (err error) {
+	defer func() {
+		closeErr := rows.Close()
+		if err == nil {
+			err = closeErr
+		}
+	}()
+
 	if !rows.Next() {
 		return sql.ErrNoRows
 	}
 
-	err := rows.Scan(dest...)
-	if err != nil {
-		return err
-	}
-
-	return rows.Close()
+	return rows.Scan(dest...)
 }
 
 // QueryVisit runs query with ctx and args, then passes the result to ScanVisit.

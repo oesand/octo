@@ -65,8 +65,9 @@ func TestScanVisit(t *testing.T) {
 		{name: "all", values: []int{4, 5}, want: []int{4, 5}, closes: 1},
 		{name: "empty", closes: 1},
 		{name: "stop", values: []int{4, 5}, stop: true, want: []int{4}, closes: 1},
-		{name: "scan error", values: []int{4}, scanErr: failure, wantErr: failure},
+		{name: "scan error", values: []int{4}, scanErr: failure, wantErr: failure, closes: 1},
 		{name: "close error", closeErr: failure, wantErr: failure, closes: 1},
+		{name: "scan error wins", values: []int{4}, scanErr: failure, closeErr: errors.New("close"), wantErr: failure, closes: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := &testRows{values: tc.values, scanErr: tc.scanErr, closeErr: tc.closeErr}
@@ -97,9 +98,11 @@ func TestScanFirst(t *testing.T) {
 		closes                     int
 	}{
 		{name: "first", values: []int{8, 9}, closes: 1},
-		{name: "empty", wantErr: sql.ErrNoRows},
-		{name: "scan error", values: []int{8}, scanErr: failure, wantErr: failure},
+		{name: "empty", wantErr: sql.ErrNoRows, closes: 1},
+		{name: "scan error", values: []int{8}, scanErr: failure, wantErr: failure, closes: 1},
 		{name: "close error", values: []int{8}, closeErr: failure, wantErr: failure, closes: 1},
+		{name: "scan error wins", values: []int{8}, scanErr: failure, closeErr: errors.New("close"), wantErr: failure, closes: 1},
+		{name: "empty error wins", closeErr: failure, wantErr: sql.ErrNoRows, closes: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := &testRows{values: tc.values, scanErr: tc.scanErr, closeErr: tc.closeErr}
@@ -142,6 +145,41 @@ func TestQueryHelpers(t *testing.T) {
 			} else if err != nil || value != 7 || r.closes != 1 {
 				t.Fatalf("err=%v value=%d closes=%d", err, value, r.closes)
 			}
+		}
+	}
+}
+
+func TestScanVisitClosesOnVisitorPanic(t *testing.T) {
+	rows := &testRows{values: []int{1}, closeErr: errors.New("close")}
+	marker := errors.New("visitor panic")
+	var value int
+	func() {
+		defer func() {
+			if got := recover(); got != marker {
+				t.Fatalf("panic=%v; want original panic", got)
+			}
+		}()
+		_ = ScanVisit(rows, func(int) bool { panic(marker) }, &value)
+	}()
+	if rows.closes != 1 {
+		t.Fatalf("closes=%d; want 1", rows.closes)
+	}
+}
+
+func TestQueryHelpersCloseOnScanError(t *testing.T) {
+	for _, first := range []bool{false, true} {
+		failure := errors.New("scan")
+		rows := &testRows{values: []int{1}, scanErr: failure}
+		exec := &queryExec{rows: rows}
+		var value int
+		var err error
+		if first {
+			err = QueryFirst(exec, context.Background(), []any{&value}, "select")
+		} else {
+			err = QueryVisit(exec, context.Background(), []any{&value}, func(int) bool { t.Fatal("visitor called after scan error"); return true }, "select")
+		}
+		if !errors.Is(err, failure) || rows.closes != 1 {
+			t.Fatalf("first=%v err=%v closes=%d", first, err, rows.closes)
 		}
 	}
 }
